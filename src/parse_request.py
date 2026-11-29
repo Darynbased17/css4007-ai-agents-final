@@ -43,7 +43,7 @@ def extract_json(text: str) -> dict:
     if start == -1 or end == -1:
         raise LLMError(f"Model did not return JSON: {text[:100]}")
     try:
-        return json.loads(text[start:end + 1])
+        return json.loads(text[start : end + 1])
     except json.JSONDecodeError as error:
         raise LLMError(f"Model returned broken JSON: {error}") from error
 
@@ -78,9 +78,16 @@ def parse_request(text: str, model: str | None = None, chat_fn=chat) -> dict:
             last_error = error
             # Показываем модели её ответ и ошибку, чтобы в следующей попытке она исправилась
             messages.append({"role": "assistant", "content": answer["text"]})
-            messages.append({"role": "user", "content": f"Your answer is invalid: {error}. Return only the corrected JSON object"})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"Your answer is invalid: {error}. Return only the corrected JSON object",
+                }
+            )
 
-    raise LLMError(f"Model did not return valid filters after {MAX_RETRIES + 1} attempts: {last_error}")
+    raise LLMError(
+        f"Model did not return valid filters after {MAX_RETRIES + 1} attempts: {last_error}"
+    )
 
 
 if __name__ == "__main__":
@@ -94,4 +101,6 @@ if __name__ == "__main__":
         print(f"Error: {error}")
         sys.exit(1)
     print(json.dumps(result["filters"], ensure_ascii=False, indent=2))
-    print(f"Attempts: {result['attempts']}, tokens: {result['input_tokens']} in, {result['output_tokens']} out")
+    print(
+        f"Attempts: {result['attempts']}, tokens: {result['input_tokens']} in, {result['output_tokens']} out"
+    )
