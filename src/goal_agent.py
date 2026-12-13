@@ -41,6 +41,7 @@ def new_state(goal: str, top_n: int) -> dict:
     # Явное состояние агента: всё, что он знает и сделал, хранится здесь
     return {
         "goal": goal,
+        "report": None,  # путь к сохранённому отчёту или почему не сохранён
         "top_n": top_n,
         "filters": None,
         "original_filters": None,
@@ -171,6 +172,8 @@ def run_goal(
     tool_fn=execute_tool,
     limits: dict | None = None,
     trace_path: Path | None = TRACE_PATH,
+    save: bool = False,
+    approve_fn=input,
 ) -> dict:
     # Главный цикл: план -> действие -> наблюдение -> обновление состояния -> продолжить / перепланировать / стоп
     state = new_state(goal, top_n)
@@ -301,7 +304,34 @@ def run_goal(
             verify_result(state)
             record(state, "verify", {}, f"{state['status']}: {state['stop_reason']}")
 
+    # 4. Сохранение отчёта: действие с последствиями, поэтому только после "yes" человека
+    if save and state["status"] in ("completed", "partial"):
+        save_report(state, df, log_path, approve_fn)
+
     return finish(state, trace_path)
+
+
+def save_report(state: dict, df, log_path, approve_fn) -> None:
+    # Спрашивает человека; без "yes" ничего не пишет; после записи проверяет файл
+    filename = f"goal_{datetime.now():%Y%m%d_%H%M%S}.md"
+    content = "# Apartment report\n\nGoal: " + state["goal"] + "\n\n```\n" + format_result(state) + "\n```\n"
+    answer = approve_fn(f"Save report to reports/generated/{filename}? (yes/no): ")
+    if str(answer).strip().lower() not in ("yes", "y", "да"):
+        state["report"] = "not saved: the user did not approve"
+        record(state, "save_report", {"filename": filename}, "user said no -> not saved")
+        return
+
+    # Право на запись даётся только здесь, на один вызов, после согласия человека
+    result = execute_tool("save_report", {"filename": filename, "content": content}, df, log_path,
+                          allowed={"read", "write"})
+    if "error" in result:
+        state["report"] = f"not saved: {result['error']}"
+    else:
+        # Проверка: файл существует и в нём есть каждая квартира из итога
+        text = Path(result["saved"]).read_text(encoding="utf-8")
+        missing = [item["listing_id"] for item in state["ranked"] if item["listing_id"] not in text]
+        state["report"] = result["saved"] if not missing else f"saved but unverified, missing {missing}"
+    record(state, "save_report", {"filename": filename}, state["report"])
 
 
 def finish(state: dict, trace_path: Path | None) -> dict:
@@ -324,6 +354,7 @@ def finish(state: dict, trace_path: Path | None) -> dict:
                     "trace",
                 ]
             }
+            entry["report"] = state.get("report")
             entry["time"] = datetime.now().isoformat(timespec="seconds")
             f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
     return state
@@ -351,13 +382,15 @@ def format_result(state: dict) -> str:
             )
     if state["errors"]:
         lines.append(f"\nTool errors: {len(state['errors'])}")
+    if state.get("report"):
+        lines.append(f"\nReport: {state['report']}")
     return "\n".join(lines)
 
 
 # Этот блок работает только при прямом запуске файла, при import не работает
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print('Usage: python src/goal_agent.py "your goal" [--top 5]')
+        print('Usage: python src/goal_agent.py "your goal" [--top 5] [--save]')
         sys.exit(1)
     top = 5
     if "--top" in sys.argv:
@@ -366,4 +399,4 @@ if __name__ == "__main__":
         except (IndexError, ValueError):
             print("--top needs a number from 1 to 10")
             sys.exit(1)
-    print(format_result(run_goal(sys.argv[1], top_n=top)))
+    print(format_result(run_goal(sys.argv[1], top_n=top, save="--save" in sys.argv)))
