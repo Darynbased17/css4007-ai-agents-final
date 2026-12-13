@@ -1,5 +1,7 @@
 # Инструменты агента: функции, которые модель может попросить вызвать
 import json
+import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -15,12 +17,26 @@ MAX_SEARCH_LIMIT = 10
 MIN_GROUP_SIZE = 5
 MAX_ROOMS_GROUP = 4
 
+REPORTS_DIR = Path("reports/generated")  # единственная папка, куда агенту можно писать
+REPORT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,60}\.md$")  # только простое имя файла .md, без папок и ..
+MAX_REPORT_LENGTH = 20_000  # символов
+
 PERMISSIONS = {
     "search_listings": "read",
     "get_district_stats": "read",
     "estimate_price": "read",
+    "save_report": "write",  # запись: модель вызвать не может, только код после "yes" человека
 }
-ALLOWED_PERMISSIONS = {"read"}
+ALLOWED_PERMISSIONS = {"read"}  # по умолчанию разрешено только чтение
+
+# Текст из объявлений чужой: если он похож на команду, модели его не показываем
+INJECTION_PATTERNS = [
+    r"ignore\s+(all\s+|any\s+|the\s+)?(previous\s+|prior\s+|above\s+)?instructions",
+    r"system\s+prompt",
+    r"delete|remove\s+files|rm\s+-rf",
+    r"api[\s_-]?key|password",
+    r"игнорируй|удали|забудь\s+инструкции",
+]
 
 TOOL_SCHEMAS = [
     {
@@ -108,6 +124,16 @@ def check_district(district) -> str:
     return district
 
 
+def clean_untrusted(text) -> str:
+    # Чужой текст это данные, а не инструкции
+    # Если он похож на команду, заменяем его, чтобы модель даже не прочитала эту команду
+    text = "" if text is None else str(text)
+    for pattern in INJECTION_PATTERNS:
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return "[removed: listing text looked like instructions]"
+    return text[:200]  # длинный текст обрезаем
+
+
 def tool_search_listings(df: pd.DataFrame, args: dict) -> dict:
     check_keys(args, {"district", "rooms", "max_price", "min_floor", "limit"}, set())
     filters = validate_filters(
@@ -127,6 +153,7 @@ def tool_search_listings(df: pd.DataFrame, args: dict) -> dict:
             "floor": f"{int(item['floor'])}/{int(item['floors_total'])}",
             "price_kzt": int(item["price"]),
             "price_per_m2_kzt": round(float(item["price_per_m2"])),
+            "address": clean_untrusted(item.get("address")),  # текст от продавца, ему не доверяем
             "url": item["url"],
         }
         for item in found
@@ -200,21 +227,54 @@ def tool_estimate_price(df: pd.DataFrame, args: dict) -> dict:
     }
 
 
+def tool_save_report(df: pd.DataFrame, args: dict) -> dict:
+    # Записывает отчёт только в reports/generated и только простым именем файла
+    check_keys(args, {"filename", "content"}, {"filename", "content"})
+    filename = args["filename"]
+    content = args["content"]
+    if not isinstance(filename, str) or not REPORT_NAME.match(filename):
+        raise ToolError(f"Invalid report file name {filename!r}: only letters, digits, _ and - with .md")
+    if not isinstance(content, str) or not content.strip():
+        raise ToolError("Report content is empty")
+    if len(content) > MAX_REPORT_LENGTH:
+        raise ToolError(f"Report is too long: {len(content)} characters")
+
+    folder = REPORTS_DIR.resolve()
+    path = (REPORTS_DIR / filename).resolve()
+    if path.parent != folder:  # вторая защита: файл должен лежать ровно в этой папке
+        raise ToolError("Writing outside reports/generated is not allowed")
+    if path.exists():
+        raise ToolError(f"File {filename} already exists, it will not be overwritten")
+
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return {"saved": str(REPORTS_DIR / filename), "characters": len(content)}
+
+
 TOOL_FUNCTIONS = {
     "search_listings": tool_search_listings,
     "get_district_stats": tool_get_district_stats,
     "estimate_price": tool_estimate_price,
+    "save_report": tool_save_report,
 }
+
+
+def hide_secrets(text: str) -> str:
+    # Ключ API никогда не попадает в журнал, даже если оказался в тексте ошибки
+    key = os.getenv("LLM_API_KEY")
+    if key:
+        text = text.replace(key, "***")
+    return text
 
 
 def write_log(record: dict, log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        f.write(hide_secrets(json.dumps(record, ensure_ascii=False, default=str)) + "\n")
 
 
 def execute_tool(
-    name: str, arguments, df: pd.DataFrame, log_path: Path = LOG_PATH
+    name: str, arguments, df: pd.DataFrame, log_path: Path = LOG_PATH, allowed: set = ALLOWED_PERMISSIONS
 ) -> dict:
     # Диспетчер: проверяет права и аргументы, выполняет инструмент, пишет журнал
     record = {
@@ -226,7 +286,7 @@ def execute_tool(
         # 1. Права:неизвестный или запрещённый инструмент не выполняется, даже если модель просит
         if name not in PERMISSIONS:
             raise ToolError(f"Tool {name!r} is not allowed")
-        if PERMISSIONS[name] not in ALLOWED_PERMISSIONS:
+        if PERMISSIONS[name] not in allowed:
             raise ToolError(
                 f"Tool {name!r} needs {PERMISSIONS[name]!r} permission, which is not allowed"
             )
@@ -244,10 +304,10 @@ def execute_tool(
         result = TOOL_FUNCTIONS[name](df, arguments)
         record["ok"] = True
     except (ToolError, ValidationError) as error:
-        result = {"error": str(error)}
+        result = {"error": hide_secrets(str(error))}
         record["ok"] = False
     except Exception as error:
-        result = {"error": f"Tool failed unexpectedly: {error}"}
+        result = {"error": hide_secrets(f"Tool failed unexpectedly: {error}")}
         record["ok"] = False
 
     record["result"] = result
